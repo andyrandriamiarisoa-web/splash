@@ -1412,7 +1412,7 @@ chunk of `R` rows (more than 32), for `R` up to 64 the staged 64-row tile at eve
 `af4g64`, `af5g64` and `q80` the int8-activation tile (`prefill int8`) and its GEMM alone on codes the
 scratch holds (`int8 codes`, as a SwiGLU's up runs on its gate's); the formats `float-bf16` and
 `float-f32`, and `float-<format>` for a quantized format's native rows (such as `float-af8g64`),
-time the float projection (`ops::addGgufFloat`, widths of any multiple of 8) on both float tiles
+time the float projection (`ops::addGgufFloat`, any positive output width) on both float tiles
 instead, marking `selectFloatTile`'s pick; `make benchmark-gguf-moe` times one MoE layer at the 35B
 shape, or at Qwen3.8-Flash-Next's or Flint's (`GGUF_MOE_ARGS='flash-next'` or `'flint'`), or at
 any other (`'HxIxExK'`), on the device's plans, each decode step also as the GB/s its layer and its

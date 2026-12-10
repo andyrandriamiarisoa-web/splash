@@ -516,18 +516,13 @@ do), each expert's gate rows then its up rows. The planner reads each expert's
 rows of it into the gate and up tensors, so the images are those of the two
 tensors.
 
-A MoE GGUF may keep fewer routed experts than its family, as
-`ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF` keeps 256 of
-Qwen3.8-Flash-Next's 512. Its derived configuration states the header's
-`expert_count` as `num_experts` (`gguf.model_config`), and the engine serves
-any count of at most the family's that the MoE kernels route (`ops::MoeShape`,
-at least the experts each token takes) and whose router's float projection
-fills whole 8-column tiles (`ggufRoutedExperts`): the model check takes that
-count, and every start plans, sizes and loads the model by it. Every other
-dimension is the family's, and every start's planner holds the header's
-`expert_count` and each router and expert tensor to the count. A configuration
-without it, which an earlier release derived, states the family's; an MLX
-target's count must be the family's.
+Pour une architecture déjà gérée, le nombre d’experts routés peut varier entre
+le nombre sélectionné par jeton et le nombre d’experts de la famille d’origine.
+Le moteur utilise le nombre déclaré dans l’en-tête GGUF ou la configuration MLX
+pour dimensionner le routeur et charger les tenseurs. Metal traite aussi une
+dernière tuile incomplète. Les anciens en-têtes dérivés sans nombre d’experts
+conservent la valeur de la famille. Les autres dimensions et le brouillon
+restent soumis à la validation de cette architecture.
 
 llama.cpp's NVFP4 (type 40, as in `cdiamond/Qwen3.8-27B-iMatrix-NVFP4-MTP-GGUF`)
 is `block_nvfp4`: 64 elements, a UE4M3 scale per 16 (an E4M3 byte whose bit 7
@@ -1546,3 +1541,9 @@ byte but for the 27B's GDN decay vectors, each within a float ULP. For an
 installed package it also names the Hub cache folder holding the package's
 files, which nothing reads any more and can be deleted. A package is
 recognized by its `manifest.json`, which names the package format.
+
+## Graphes locaux de Nestor
+
+Le graphe DFlash2 spécialisé reste accessible avec `splash serve`. Nestor peut également employer le recycleur d’experts `runtime/model/SlotRecycler.cpp` avec un graphe GGUF ou MLX. Ces intégrations servent le texte sur la boucle locale et conservent l’attention et le routeur du modèle.
+
+Le graphe GGUF se compile dans la fourche de llama.cpp avec l’option CMake `LLAMA_SPLASH_SOURCE` pointant sur cet arbre. Pour MLX, `make -C install/graphe_mlx` construit `build/libsplash_arc.dylib`. Le script `install/graphe_mlx/serveur.py` utilise le Python de l’environnement MLX-LM de Nestor. `serveur.py --help` indique les paramètres de port, de contexte et les budgets en octets. L’adaptateur remplace les projections routées MLX dont les noms et dimensions correspondent à ceux des tenseurs safetensors. Il refuse un modèle dont il ne peut retrouver les projections. Les deux graphes peuvent ainsi utiliser les experts sans brouillon DFlash2 propre à la cible.

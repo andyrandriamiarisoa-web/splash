@@ -225,13 +225,15 @@ bool inside(float got, double exact, double bound) {
 // would fail shader validation. The simdgroup tile reads K in steps of 64
 // inputs, zeros past a row's end: K = 96 and 2080 end in part of a step, and
 // K = 96 leaves six of its eight K parts without one.
-int floatProjection(MetalBackend &backend) {
+int floatProjection(MetalBackend &backend, bool bordSeulement = false, bool simdSeul = false) {
   int failures = 0;
   for (const uint32_t K : {96u, 512u, 2048u, 2080u})
-    for (const uint32_t N : {16u, 64u, 256u}) {
+    for (const uint32_t N : {1u, 16u, 161u, 64u, 256u}) {
+      if (bordSeulement && (K != 96 || N % 8 == 0)) continue;
       const Tensor w = floating(backend, N, K, 0.05f);
       for (const FloatTile tile : {FloatTile::Simdgroup, FloatTile::NeuralAccelerator}) {
         const bool accelerator = tile == FloatTile::NeuralAccelerator;
+        if (simdSeul && accelerator) continue;
         double worst = 0, sum = 0;
         size_t outputs = 0;
         int tileFailures = 0;
@@ -2033,12 +2035,14 @@ int stagedTiles(MetalBackend &backend, const char *metallib) {
 int main(int argc, const char *argv[]) {
   @autoreleasepool {
     const bool stress = argc == 4 && std::string(argv[2]) == "float-stress";
-    if (argc != 2 && !stress) {
-      std::cerr << "usage: gguf-moe <production-and-test.metallib> [float-stress <iterations>]\n";
+    const bool bord = argc == 3 && (std::string(argv[2]) == "bord-routeur" || std::string(argv[2]) == "bord-routeur-simd");
+    if (argc != 2 && !stress && !bord) {
+      std::cerr << "usage: gguf-moe <production-and-test.metallib> [float-stress <iterations>|bord-routeur|bord-routeur-simd]\n";
       return 2;
     }
     try {
       MetalBackend backend(argv[1]);
+      if (bord) return floatProjection(backend, true, std::string(argv[2]) == "bord-routeur-simd") ? 1 : 0;
       if (stress) {
         const int iterations = std::atoi(argv[3]);
         int failed = 0;

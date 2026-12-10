@@ -789,7 +789,7 @@ void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, std::spa
   for (const FloatProjection &p : projections) {
     const QuantizedSegment &w = *p.weights;
     const uint32_t n = w.outputSize;
-    if (!w.isFloat() || w.inputSize != k || !n || n % 8 || p.outOffset + uint64_t{n} > p.outStride ||
+    if (!w.isFloat() || w.inputSize != k || !n || p.outOffset + uint64_t{n} > p.outStride ||
         (p.tile == FloatTile::NeuralAccelerator && (rows < 16 || k % 32)))
       throw std::invalid_argument("invalid float projection");
     // The rows of a quantized format write fp32, the MoE router's scores.

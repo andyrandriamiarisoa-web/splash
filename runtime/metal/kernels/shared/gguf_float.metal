@@ -126,8 +126,11 @@ inline void project(device const bfloat *input, FloatProjection<T> projection, c
   const uint K = p.input_size, runs = K / 8, column = projection.tile * 8 + l.fn, row0 = y * kRows;
   const uint live = min(kRows, p.rows - row0);
   const uint steps = (K + kStep - 1) / kStep, first = sg * steps / kSplits, last = (sg + 1) * steps / kSplits;
-  device const uchar *w0 = float_row<W>(projection.weights, column, K),
-                     *w1 = float_row<W>(projection.weights, column + 1, K);
+  // La dernière tuile peut déborder du routeur. Répéter une ligne valide
+  // garde le produit SIMD uniforme. Seules les colonnes réelles seront écrites.
+  const uint last_column = projection.output_size - 1;
+  device const uchar *w0 = float_row<W>(projection.weights, min(column, last_column), K),
+                     *w1 = float_row<W>(projection.weights, min(column + 1, last_column), K);
   const auto load = [&](uint step, thread Eight<W> (&b)[2]) {
     const uint run = step * 8 + l.fm;
     b[0] = Eight<W>::load(w0, run * 8, run < runs);
@@ -162,12 +165,12 @@ inline void project(device const bfloat *input, FloatProjection<T> projection, c
   for (uint f = 0; f < kFragments; ++f) parts[(sg * kFragments + f) * 32 + lane] = acc[f][0] + acc[f][1];
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const uint f = sg, row = f * 8 + l.fm;
-  if (f >= kFragments || row >= live) return;
+  if (f >= kFragments || row >= live || column >= projection.output_size) return;
   float2 total = float2(0);
   for (uint s = 0; s < kSplits; ++s) total += parts[(s * kFragments + f) * 32 + lane];
   device T *out = projection.output + ulong(row0 + row) * projection.out_stride + projection.out_offset + column;
   out[0] = T(total.x);
-  out[1] = T(total.y);
+  if (column < last_column) out[1] = T(total.y);
 }
 
 } // namespace gguf_float

@@ -231,7 +231,7 @@ static_assert(sizeof(GgufRotationParams) == 4, "GGUF rotation parameters are 4 b
 struct GgufFloatParams {
   uint32_t rows;
   uint32_t input_size;                          // K, a multiple of 8
-  uint32_t output_size[GGUF_FLOAT_PROJECTIONS]; // N, a multiple of 8; 0 past the last projection
+  uint32_t output_size[GGUF_FLOAT_PROJECTIONS]; // N ; 0 après la dernière projection
   uint32_t out_stride[GGUF_FLOAT_PROJECTIONS];  // columns of a destination row
   uint32_t out_offset[GGUF_FLOAT_PROJECTIONS];  // first destination column
 };

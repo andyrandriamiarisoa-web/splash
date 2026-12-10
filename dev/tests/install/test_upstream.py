@@ -336,8 +336,8 @@ class UpstreamTest(unittest.TestCase):
                 UNSUPPORTED.format("text model type qwen3_moe"),
             ),
             (
-                {"num_experts": 128},
-                "num_experts mismatch: safetensors 128, runtime 256",
+                {"num_experts": 7},
+                "num_experts: safetensors 7, Qwen3.6-35B-A3B from 8 to 256",
             ),
         ):
             family = MOE if "num_experts" in changes else DENSE

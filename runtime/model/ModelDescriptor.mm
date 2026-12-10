@@ -567,31 +567,20 @@ uint32_t draftMaskToken(NSDictionary *draft, const QwenTargetDimensions &target)
   return token;
 }
 
-// The routed experts of a GGUF target of `target`'s family: its header's
-// expert_count, which the installer derives into the config's num_experts
-// (gguf.model_config), fewer than the family's in a pruned release. A count
-// is served when it is at most the family's, a shape the MoE kernels route
-// (ops::MoeShape: from the experts each token takes to the wide slots), and
-// whole 8-column tiles of the router's float projection (GgufFloatParams);
-// every start's planner holds the header and each expert tensor to it
-// (gguf::planImages). A config without it, which an earlier release
-// derived, states the family's.
-uint32_t ggufRoutedExperts(NSDictionary *text, const QwenHybridLayout &target) {
-  if (!text[@"num_experts"]) return target.experts;
-  constexpr uint32_t routerTile = 8;
-  const auto served = [&](uint32_t experts) {
-    ops::MoeShape shape = target.moeBlockShape();
-    shape.experts = experts;
-    return experts <= target.experts && experts % routerTile == 0 && shape.valid();
-  };
-  const uint32_t experts = requireWhole(text[@"num_experts"], "text config num_experts");
-  if (served(experts)) return experts;
-  // The refusal names the counts served, from the fewest to the family's.
-  uint32_t fewest = routerTile;
-  while (fewest < target.experts && !served(fewest)) fewest += routerTile;
-  throw unsupportedModel("text config num_experts: GGUF " + std::to_string(experts) + ", " +
-                         std::string(target.family) + " a multiple of " + std::to_string(routerTile) + " from " +
-                         std::to_string(fewest) + " to " + std::to_string(target.experts));
+// Le nombre d'experts vient du point de contrôle. Les anciens en-têtes
+// dérivés sans ce champ conservent le nombre d'origine de la famille.
+uint32_t routedExperts(NSDictionary *text, const QwenHybridLayout &target, TargetSource source) {
+  id count = text[@"num_experts"] ?: text[@"n_routed_experts"];
+  if (!count) return target.experts;
+  const uint32_t experts = requireWhole(count, "text config num_experts");
+  if (text[@"n_routed_experts"] && requireWhole(text[@"n_routed_experts"], "text config n_routed_experts") != experts)
+    throw unsupportedModel("num_experts and n_routed_experts disagree");
+  ops::MoeShape shape = target.moeBlockShape();
+  shape.experts = experts;
+  if (experts <= target.experts && shape.valid()) return experts;
+  throw unsupportedModel("text config num_experts: " + std::string(sourceName(source)) + " " +
+                         std::to_string(experts) + ", " + std::string(target.family) + " from " +
+                         std::to_string(target.expertsPerToken) + " to " + std::to_string(target.experts));
 }
 
 // An MLX target's quantization, the "quantization" object of its config.json:
@@ -970,8 +959,7 @@ void validateVisionConfig(NSDictionary *vision, const ops::VisionLayout &layout,
 // config's model type names, from the source formats its record names, with
 // each config checked: the target's, as those formats require, its vision
 // tower's, and its DFlash2 draft's, whose layout it reads (readDraftLayout),
-// unless draft is nil. A GGUF MoE target has the routed experts its config
-// states (ggufRoutedExperts).
+// unless draft is nil. A MoE target has the routed experts its configuration states.
 ModelDescriptor describeSourceModel(std::string name, std::string_view targetFormat,
                                     std::string_view visionFormat, NSDictionary *config,
                                     NSDictionary *draft) {
@@ -1017,10 +1005,10 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
   // holds its draft's.
   DFlashDraftLayout dflashLayout;
   std::visit([&](auto &layout) {
+    if (layout.ffnKind == QwenFfnKind::SparseMoe)
+      layout.experts = routedExperts(text, layout, targetSource);
     validateTextConfig(text, layout, targetSource);
     if (targetSource == TargetSource::Safetensors) requireQuantization(config);
-    if (targetSource == TargetSource::Gguf && layout.ffnKind == QwenFfnKind::SparseMoe)
-      layout.experts = ggufRoutedExperts(text, layout);
     if (draft && layout.draftChoosesMaskToken()) layout.maskToken = draftMaskToken(draft, layout);
     if (draft) dflashLayout = readDraftLayout(draft, layout);
   }, *target);

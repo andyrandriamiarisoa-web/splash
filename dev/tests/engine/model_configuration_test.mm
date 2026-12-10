@@ -607,8 +607,8 @@ void testVisionConfig(const std::filesystem::path &fixtures) {
 
 // A GGUF MoE target is served by the routed experts its config states, which
 // the installer derives from the header, fewer than its family's in a pruned
-// release: a multiple of 8 from the experts each token takes to the family's
-// (ggufRoutedExperts). Every other dimension stays the family's, and a config
+// release: any count from the experts each token takes to the family's
+// (routedExperts). Every other dimension stays the family's, and a config
 // without the count, which an earlier release derived, states the family's.
 // An MLX target's count is the family's.
 void testPrunedExperts(const std::filesystem::path &fixtures) {
@@ -627,16 +627,16 @@ void testPrunedExperts(const std::filesystem::path &fixtures) {
   require(pruned.valid() && pruned.target == withExperts(model::Qwen4ExpLayout{}, 256) &&
               pruned.draft == test::flashNextDraft(),
           "a pruned Qwen3.8-Flash-Next GGUF was not described as its family with its experts");
-  for (const uint32_t experts : {16U, 512U})
+  for (const uint32_t experts : {10U, 12U, 161U, 512U})
     require(inspect(flashWith(experts)).target == withExperts(model::Qwen4ExpLayout{}, experts),
             "a Qwen3.8-Flash-Next GGUF of " + std::to_string(experts) + " experts was not served by them");
   require(inspect(flash.with(&SourceModel::config, R"("num_experts": 512,)", "")).target ==
               model::TargetLayout{model::Qwen4ExpLayout{}},
           "a GGUF config without its experts did not state the family's");
-  for (const uint32_t experts : {8U, 12U, 520U})
+  for (const uint32_t experts : {0U, 8U, 520U})
     refuses(flashWith(experts),
             "(text config num_experts: GGUF " + std::to_string(experts) +
-                ", Qwen3.8-Flash-Next a multiple of 8 from 16 to 512)",
+                ", Qwen3.8-Flash-Next from 10 to 512)",
             "a Qwen3.8-Flash-Next GGUF of " + std::to_string(experts) + " experts was accepted");
   refuses(flash.with(&SourceModel::config, R"("num_experts": 512)", R"("num_experts": true)"),
           "text config num_experts must be a number", "a GGUF config's experts were read from a boolean");
@@ -649,12 +649,12 @@ void testPrunedExperts(const std::filesystem::path &fixtures) {
   for (const uint32_t experts : {8U, 128U})
     require(inspect(moeWith(experts)).target == withExperts(model::Qwen3_6MoeLayout{}, experts),
             "a Qwen3.6-35B-A3B GGUF of " + std::to_string(experts) + " experts was not served by them");
-  refuses(moeWith(264), "(text config num_experts: GGUF 264, Qwen3.6-35B-A3B a multiple of 8 from 8 to 256)",
+  refuses(moeWith(264), "(text config num_experts: GGUF 264, Qwen3.6-35B-A3B from 8 to 256)",
           "a Qwen3.6-35B-A3B GGUF of more experts than its family's was accepted");
-  refuses(mlxModel(fixtures, "qwen3.6-35b-a3b")
-              .with(&SourceModel::config, R"("num_experts": 256)", R"("num_experts": 128)"),
-          "text config num_experts mismatch: safetensors 128, runtime 256",
-          "an MLX target of other experts than its family's was accepted");
+  const auto mlx = mlxModel(fixtures, "qwen3.6-35b-a3b")
+                       .with(&SourceModel::config, R"("num_experts": 256)", R"("num_experts": 161)");
+  require(inspect(mlx).target == withExperts(model::Qwen3_6MoeLayout{}, 161),
+          "le plan MLX doit utiliser les 161 experts déclarés");
 }
 
 // A GGUF target's headers as the installer copies them before any download:
