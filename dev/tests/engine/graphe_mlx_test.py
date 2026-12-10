@@ -12,12 +12,13 @@ from unittest.mock import patch
 import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten
+from mlx_lm.models.cache import KVCache, make_prompt_cache
 from mlx_lm.models import dbrx, deepseek_v2, gemma4_text, glm4_moe, mistral4, mixtral, olmoe, phimoe, qwen3_moe
 from mlx_lm.models.switch_layers import SwitchLinear
 from mlx_lm.utils import load_model
 
 from install.graphe_mlx.chargement import charger_graphe, lecteur_origines
-from install.graphe_mlx.experts import PlanPoids, adapter, ouvrir_fragments
+from install.graphe_mlx.experts import CacheKVExperts, PlanPoids, adapter, ouvrir_fragments
 
 
 class Projections(nn.Module):
@@ -28,6 +29,46 @@ class Projections(nn.Module):
 
 
 class TestProjections(unittest.TestCase):
+    def test_eviction_globale_par_expert_quand_le_kv_grandit(self):
+        module = SwitchLinear(2, 4, 3)
+        p = [(None, 'couche.experts.' + nom, module, {}, 32) for nom in ('gate', 'up')]
+        cache = CacheKVExperts(p, 192, 192)
+        kv = KVCache()
+        kv.step = 1
+        cache.kv = [kv]
+        lectures = []
+        def lire(projection, expert):
+            def charger(i):
+                lectures.append((projection, i))
+                return (projection, i)
+            self.assertEqual(cache.charger(projection, [expert], charger, False), [(projection, expert)])
+        for expert in (0, 1, 2, 1, 2):
+            lire(0, expert)
+        self.assertEqual(lectures, [(0, 0), (0, 1), (0, 2)])
+        bloc = mx.zeros((1, 1, 1, 8), mx.float32)
+        kv.update_and_fetch(bloc, bloc)
+        cache.ajuster()
+        self.assertEqual(len(cache.stock.valeurs), 2)
+        for expert in (1, 2):
+            lire(0, expert)
+            lire(1, expert)
+        self.assertEqual(lectures[3:], [(1, 1), (1, 2)])
+        lire(0, 0)
+        self.assertEqual(lectures[-1], (0, 0))
+        for _ in range(2):
+            kv.update_and_fetch(bloc, bloc)
+        cache.ajuster()
+        self.assertEqual(len(cache.stock.valeurs), 0)
+        lire(0, 1)
+        lire(0, 1)
+        self.assertEqual(lectures[-2:], [(0, 1), (0, 1)])
+        kv.update_and_fetch(bloc, bloc)
+        with self.assertRaisesRegex(ValueError, 'cache KV seul'):
+            cache.ajuster()
+        cache.kv = []
+        cache.ajuster()
+        self.assertEqual(len(cache.stock.valeurs), 3)
+
     def test_poids_separes_des_graphes_mlx(self):
         commun = dict(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=1,
                       num_attention_heads=2, num_key_value_heads=1, num_experts_per_tok=2)
@@ -159,10 +200,20 @@ class TestProjections(unittest.TestCase):
                 poids[base + '.down_proj'] = poids.pop(feuilles + '.down_proj.weight')
                 mx.save_safetensors(str(repertoire / 'model-1.safetensors'), poids)
                 mx.save_safetensors(str(repertoire / 'model-2.safetensors'), {base + '.gate_up_proj': fusion})
-                modele, _, projections = charger_graphe(repertoire, gate[0].nbytes)
-                self.assertEqual(projections, 3)
-                for jetons in (mx.array([[3, 5, 11, 17]]), mx.array([[7]])):
-                    self.assertTrue(mx.allclose(modele(jetons), reference(jetons), atol=1e-5, rtol=1e-5).item())
+                taille = sum(p.nbytes for _, p in tree_flatten(reference.parameters()))
+                for plafond, projections in [(None, 3), (taille - 1, 3), (taille, None)]:
+                    modele, _, n = charger_graphe(repertoire, gate[0].nbytes, plafond_resident=plafond)
+                    self.assertEqual(n, projections)
+                    for jetons in (mx.array([[3, 5, 11, 17]]), mx.array([[7]])):
+                        self.assertTrue(mx.allclose(modele(jetons), reference(jetons), atol=1e-5, rtol=1e-5).item())
+                modele, _, n = charger_graphe(repertoire, taille, plafond_partage=taille)
+                self.assertEqual(n, 3)
+                jetons = mx.array([[3, 5, 11, 17]])
+                kv = make_prompt_cache(modele)
+                attendu = reference(jetons, cache=make_prompt_cache(reference))
+                self.assertTrue(mx.allclose(modele(jetons, cache=kv), attendu, atol=1e-5, rtol=1e-5).item())
+                partage = modele._cache_kv_experts_splash
+                self.assertLessEqual(len(partage.stock.valeurs) * partage.octets_expert + sum(c.nbytes for c in kv), taille)
 
     def test_modele_dbrx_brut_depuis_deux_fragments(self):
         args = dbrx.ModelArgs('dbrx', 64, 32, {'ffn_hidden_size': 48, 'moe_num_experts': 4,

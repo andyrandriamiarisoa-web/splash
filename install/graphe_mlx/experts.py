@@ -108,6 +108,8 @@ class CacheExperts:
         self.valeurs = [None] * places
 
     def charger(self, projection, experts, lecture, balayage):
+        if not self.valeurs:
+            return [lecture(int(e)) for e in experts]
         cles = (c.c_uint64 * len(experts))(*((projection << 32) | int(e) for e in experts))
         places = (c.c_int32 * len(experts))()
         if self._lib.splash_arc_planifier(self._cache, cles, len(experts), balayage, places):
@@ -123,6 +125,63 @@ class CacheExperts:
                 self.valeurs[place] = lecture(int(expert))
             resultat.append(self.valeurs[place])
         return resultat
+
+    def capacite(self):
+        return max(1, len(self.valeurs))
+
+    def redimensionner(self, places):
+        if places == len(self.valeurs):
+            return
+        indices = (c.c_int32 * places)()
+        futurs = [None] * places
+        redimensionner = self._lib.splash_arc_redimensionner
+        redimensionner.argtypes = [c.c_void_p, c.c_uint32, c.POINTER(c.c_int32)]
+        if redimensionner(self._cache, places, indices):
+            raise RuntimeError('Redimensionnement du cache ARC impossible')
+        for i, ancien in enumerate(indices):
+            if ancien >= 0:
+                futurs[i] = self.valeurs[ancien]
+        self.valeurs = futurs
+
+
+class CacheKVExperts:
+    """Un emplacement ARC par expert de couche, partagé entre ses projections."""
+    def __init__(self, projections, plafond_experts, plafond_global):
+        groupes = {}
+        self.groupe = []
+        for _, nom, module, _, octets in projections:
+            nombre = getattr(module, 'num_experts', 1)
+            parent = (nom.rpartition('.')[0], nombre)
+            identite, taille = groupes.get(parent, (len(groupes), 0))
+            groupes[parent] = identite, taille + octets
+            self.groupe.append(identite)
+        # Des emplacements uniformes permettent à ARC de comparer tous les experts
+        # et bornent les octets retenus même pour des couches de tailles différentes.
+        self.octets_expert = max(taille for _, taille in groupes.values())
+        self.maximum = min(sum(n for _, n in groupes), plafond_experts // self.octets_expert)
+        self.plafond = plafond_global
+        self.kv = ()
+        self.stock = CacheExperts(max(1, min(self.maximum, plafond_global // self.octets_expert)))
+        self.ajuster()
+
+    def ajuster(self):
+        utilises = sum(cache.nbytes for cache in self.kv)
+        libres = self.plafond - utilises
+        self.stock.redimensionner(min(self.maximum, max(0, libres) // self.octets_expert))
+        if libres < 0:
+            raise ValueError(f'Le cache KV seul dépasse le plafond partagé ({utilises} > {self.plafond} octets)')
+
+    def capacite(self):
+        self.ajuster()
+        return self.stock.capacite()
+
+    def charger(self, projection, experts, lecture, balayage):
+        self.ajuster()
+        entrees = self.stock.charger(self.groupe[projection], experts, lambda _: {}, balayage)
+        for expert, entree in zip(experts, entrees):
+            if projection not in entree:
+                entree[projection] = lecture(int(expert))
+        return [entree[projection] for entree in entrees]
 
 
 class PlansParExpert:
@@ -197,7 +256,7 @@ class Projection(nn.Module):
             raise ValueError("Indice d’expert hors limites")
         aplati = mx.broadcast_to(x, (*indices.shape, *x.shape[-2:])).reshape(-1, *x.shape[-2:])
         resultats = []
-        taille = len(self._cache.valeurs)
+        taille = self._cache.capacite()
         for debut, fin in lots_de_routes(routes, taille, self.experts):
             experts, locaux = np.unique(routes[debut:fin], return_inverse=True)
             lignes = self._cache.charger(self.numero, experts, self._lire, len(routes) >= 3 * self.experts)
@@ -325,7 +384,7 @@ def plan_parametre(nom, parametre, poids, nombre, modules, sources, tranches, or
     return PlanPoids(*sources[cle], cle, poids, nombre)
 
 
-def adapter(modele, dossier, budget, *, origines=None):
+def adapter(modele, dossier, budget, *, origines=None, plafond_partage=None):
     """À appeler après load(lazy=True), avant la première évaluation des poids."""
     with ExitStack() as fichiers:
         sources = ouvrir_fragments(dossier, fichiers)
@@ -345,10 +404,15 @@ def adapter(modele, dossier, budget, *, origines=None):
             tailles[octets] += nombre or 1
             projections.append((classe, nom, module, plans, octets))
         minimum = sum(tailles)
-        if not projections or budget < minimum:
+        if not projections or (plafond_partage is None and budget < minimum):
             raise ValueError(f'Projections routées absentes ou cache insuffisant (minimum {minimum} octets)')
-        total = sum(n * octets for octets, n in tailles.items())
-        caches = {octets: CacheExperts(min(n, 1 + (budget - minimum) * n // total)) for octets, n in tailles.items()}
+        if plafond_partage is None:
+            total = sum(n * octets for octets, n in tailles.items())
+            caches = {octets: CacheExperts(min(n, 1 + (budget - minimum) * n // total)) for octets, n in tailles.items()}
+        else:
+            partage = CacheKVExperts(projections, budget, plafond_partage)
+            modele._cache_kv_experts_splash = partage
+            caches = dict.fromkeys(tailles, partage)
         remplacements = [(nom, classe(i, module, plans, caches[octets]))
                          for i, (classe, nom, module, plans, octets) in enumerate(projections)]
         modele.update_modules(tree_unflatten(remplacements))

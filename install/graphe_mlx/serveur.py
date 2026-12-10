@@ -35,13 +35,16 @@ class ModeleLocal(server.ModelProvider):
     def _load(self, model_path, adapter_path=None, draft_model_path=None):
         if model_path != self.cli_args.model or adapter_path or draft_model_path or self.is_distributed:
             raise ValueError('Seul le modèle local configuré est disponible')
-        modele, config, n = charger_graphe(model_path, self.cli_args.cache_experts)
+        modele, config, n = charger_graphe(model_path, self.cli_args.cache_experts,
+                                           plafond_resident=self.cli_args.plafond_poids_residents,
+                                           plafond_partage=self.cli_args.cache_kv_et_experts)
         tokenizer = load_tokenizer(model_path, eos_token_ids=config.get('eos_token_id'))
         mx.eval(modele.parameters())
         self.model, self.tokenizer = modele, tokenizer
         self.model_key = (model_path, None, None)
         self.is_batchable = False
-        print(f'Splash ARC actif sur {n} projections routées', flush=True)
+        print('Splash MLX : poids résidents' if n is None else f'Splash ARC actif sur {n} projections routées',
+              flush=True)
 
 
 class Generation(server.ResponseGenerator):
@@ -67,10 +70,18 @@ def main():
     parser.add_argument('--port', required=True, type=int)
     parser.add_argument('--contexte', required=True, type=int)
     parser.add_argument('--cache-experts', required=True, type=int)
+    parser.add_argument('--cache-kv-et-experts', type=int,
+                        help='Plafond partagé entre le cache KV actif et les poids d’experts conservés, en octets')
+    parser.add_argument('--plafond-poids-residents', type=int,
+                        help='Garder le graphe MLX en mémoire si ses poids tiennent dans ce budget en octets')
     parser.add_argument('--memoire', required=True, type=int)
     args = parser.parse_args()
     if not 0 < args.cache_experts < args.memoire or args.contexte < 1:
         parser.error('Budget mémoire ou contexte invalide')
+    if args.plafond_poids_residents is not None and not 0 < args.plafond_poids_residents < args.memoire:
+        parser.error('Budget des poids résidents invalide')
+    if args.cache_kv_et_experts is not None and not 0 < args.cache_kv_et_experts <= args.memoire:
+        parser.error('Budget partagé KV et experts invalide')
     args.adapter_path = args.draft_model = args.chat_template = args.kv_bits = None
     args.trust_remote_code = args.pipeline = args.use_default_chat_template = False
     args.allowed_origins = []
