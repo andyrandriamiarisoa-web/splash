@@ -18,7 +18,7 @@ from mlx_lm.models.switch_layers import SwitchLinear
 from mlx_lm.utils import load_model
 
 from install.graphe_mlx.chargement import charger_graphe, lecteur_origines
-from install.graphe_mlx.experts import CacheKVExperts, PlanPoids, adapter, ouvrir_fragments
+from install.graphe_mlx.experts import CacheKVExperts, PlanPoids, adapter, borne_kv_resident, ouvrir_fragments
 
 
 class Projections(nn.Module):
@@ -217,6 +217,14 @@ class TestProjections(unittest.TestCase):
                 self.assertTrue(mx.allclose(modele(jetons, cache=kv), attendu, atol=1e-5, rtol=1e-5).item())
                 partage = modele._cache_kv_experts_splash
                 self.assertLessEqual(len(partage.stock.valeurs) * partage.octets_expert + sum(c.nbytes for c in kv), taille)
+                experts = 4 * partage.octets_expert
+                borne = borne_kv_resident(reference, 32)
+                self.assertIsNotNone(borne)
+                for limite, n_attendu in [(experts + borne - 1, 3), (experts + borne, None)]:
+                    candidat, _, n = charger_graphe(repertoire, experts, plafond_partage=limite, contexte=32)
+                    self.assertEqual(n, n_attendu)
+                    kv = make_prompt_cache(candidat)
+                    self.assertTrue(mx.allclose(candidat(jetons, cache=kv), attendu, atol=1e-5, rtol=1e-5).item())
 
     def test_modele_dbrx_brut_depuis_deux_fragments(self):
         args = dbrx.ModelArgs('dbrx', 64, 32, {'ffn_hidden_size': 48, 'moe_num_experts': 4,

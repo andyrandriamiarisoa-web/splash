@@ -21,7 +21,7 @@ def lecteur_origines():
     return extension.Origines
 
 
-def charger_graphe(dossier, budget, *, plafond_resident=None, plafond_partage=None):
+def charger_graphe(dossier, budget, *, plafond_resident=None, plafond_partage=None, contexte=None):
     dossier = Path(dossier)
     lecteur = lecteur_origines()
     origines = []
@@ -40,7 +40,8 @@ def charger_graphe(dossier, budget, *, plafond_resident=None, plafond_partage=No
 
             def __call__(self, *args, **kwargs):
                 partage = getattr(self, '_cache_kv_experts_splash', None)
-                if partage is None:
+                limite_kv = getattr(self, '_octets_kv_resident_splash', None)
+                if partage is None and limite_kv is None:
                     return super().__call__(*args, **kwargs)
                 # MLX-LM transmet le cache de la requête à chaque préremplissage
                 # et à chaque pas de décodage. Il n’y a qu’une génération active.
@@ -48,6 +49,14 @@ def charger_graphe(dossier, budget, *, plafond_resident=None, plafond_partage=No
                 if len(args) > 1 and 'cache' not in kwargs:
                     from inspect import signature
                     cache = signature(super().__call__).bind(*args, **kwargs).arguments.get('cache')
+                if limite_kv is not None:
+                    def verifier():
+                        if cache and sum(couche.nbytes for couche in cache) > limite_kv:
+                            raise ValueError('Les états KV dépassent la place réservée avec les experts résidents')
+                    verifier()
+                    sortie = super().__call__(*args, **kwargs)
+                    verifier()
+                    return sortie
                 partage.kv = cache if cache is not None else ()
                 try:
                     partage.stock.nouveau_routage()
@@ -69,5 +78,5 @@ def charger_graphe(dossier, budget, *, plafond_resident=None, plafond_partage=No
         if 0 < octets <= plafond_resident:
             return modele, config, None
     nombre = adapter(modele, dossier, budget, origines=origines.pop() if origines else None,
-                     plafond_partage=plafond_partage)
+                     plafond_partage=plafond_partage, contexte=contexte)
     return modele, config, nombre

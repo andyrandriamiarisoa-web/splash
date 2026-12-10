@@ -13,6 +13,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 from mlx.utils import tree_unflatten
+from mlx_lm.models.cache import KVCache, RotatingKVCache, make_prompt_cache
 from mlx_lm.models.dbrx import SparseMoeBlock as BlocDbrx
 from mlx_lm.models.deepseek_v2 import DeepseekV2MoE
 from mlx_lm.models.glm4_moe import MoE as BlocGlm4
@@ -187,6 +188,27 @@ class CacheKVExperts:
             if projection not in entree:
                 entree[projection] = lecture(int(expert))
         return [entree[projection] for entree in entrees]
+
+
+def borne_kv_resident(modele, contexte):
+    """Dimensionner les caches MLX ordinaires sur toute la fenêtre servie."""
+    kv = make_prompt_cache(modele)
+    if not kv or any(type(couche) not in (KVCache, RotatingKVCache) for couche in kv):
+        return None
+    # Un pas paresseux sur un cache jetable révèle les formes par couche sans
+    # évaluer les logits. Le cache de la première requête sera créé séparément.
+    modele(mx.array([[0]], dtype=mx.uint32), cache=kv)
+    borne = 0
+    for couche in kv:
+        for etat in (couche.keys, couche.values):
+            if etat is None or etat.ndim != 4 or etat.shape[0] != 1 or etat.shape[2] < 1:
+                return None
+            # La dernière allocation peut dépasser la fenêtre de step - 1
+            # positions. Compter aussi les volumes rotatifs comme des volumes
+            # pleins et réserver au moins quatre octets par composante.
+            ligne = etat.shape[1] * etat.shape[3] * max(4, etat.itemsize)
+            borne += ligne * (contexte + couche.step - 1)
+    return borne
 
 
 class PlansParExpert:
@@ -389,7 +411,7 @@ def plan_parametre(nom, parametre, poids, nombre, modules, sources, tranches, or
     return PlanPoids(*sources[cle], cle, poids, nombre)
 
 
-def adapter(modele, dossier, budget, *, origines=None, plafond_partage=None):
+def adapter(modele, dossier, budget, *, origines=None, plafond_partage=None, contexte=None):
     """À appeler après load(lazy=True), avant la première évaluation des poids."""
     with ExitStack() as fichiers:
         sources = ouvrir_fragments(dossier, fichiers)
@@ -411,8 +433,15 @@ def adapter(modele, dossier, budget, *, origines=None, plafond_partage=None):
         minimum = sum(tailles)
         if not projections or (plafond_partage is None and budget < minimum):
             raise ValueError(f'Projections routées absentes ou cache insuffisant (minimum {minimum} octets)')
+        total = sum(n * octets for octets, n in tailles.items())
+        if contexte and plafond_partage is None and total <= budget:
+            return None
+        if plafond_partage is not None and contexte and total <= min(budget, plafond_partage):
+            borne = borne_kv_resident(modele, contexte)
+            if borne is not None and total + borne <= plafond_partage:
+                modele._octets_kv_resident_splash = plafond_partage - total
+                return None
         if plafond_partage is None:
-            total = sum(n * octets for octets, n in tailles.items())
             caches = {octets: CacheExperts(min(n, 1 + (budget - minimum) * n // total)) for octets, n in tailles.items()}
         else:
             partage = CacheKVExperts(projections, budget, plafond_partage)

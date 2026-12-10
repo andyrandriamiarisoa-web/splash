@@ -37,7 +37,8 @@ class ModeleLocal(server.ModelProvider):
             raise ValueError('Seul le modèle local configuré est disponible')
         modele, config, n = charger_graphe(model_path, self.cli_args.cache_experts,
                                            plafond_resident=self.cli_args.plafond_poids_residents,
-                                           plafond_partage=self.cli_args.cache_kv_et_experts)
+                                           plafond_partage=self.cli_args.cache_kv_et_experts,
+                                           contexte=self.cli_args.contexte)
         tokenizer = load_tokenizer(model_path, eos_token_ids=config.get('eos_token_id'))
         mx.eval(modele.parameters())
         self.model, self.tokenizer = modele, tokenizer
