@@ -3,6 +3,7 @@
 import ctypes as c
 import math
 import os
+from copy import copy
 from collections import Counter
 from contextlib import ExitStack
 from pathlib import Path
@@ -12,23 +13,28 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 from mlx.utils import tree_unflatten
+from mlx_lm.models.dbrx import SparseMoeBlock as BlocDbrx
+from mlx_lm.models.mixtral import MixtralSparseMoeBlock
+from mlx_lm.models.qwen3_moe import Qwen3MoeSparseMoeBlock
 from mlx_lm.models.switch_layers import QuantizedSwitchLinear, SwitchLinear
 from install.delta import layout
 
 
 class PlanPoids:
-    def __init__(self, fichier, description, nom, poids, nombre):
+    def __init__(self, fichier, description, nom, poids, nombre, transpose=False):
         (dtype, forme), self.debut, fin = description
-        if tuple(forme) != tuple(poids.shape) or forme[0] != nombre or nombre < 1:
+        self.transpose = transpose
+        forme_modele = tuple(reversed(forme)) if transpose else tuple(forme)
+        if forme_modele != tuple(poids.shape) or (nombre is not None and (nombre < 1 or forme[0] != nombre)):
             raise ValueError(f'Dimensions incompatibles : {nom}')
         if DTYPE_SAFETENSORS.get(poids.dtype) != dtype:
             raise ValueError(f'Type de poids incompatible : {nom}')
         self.fichier = fichier
-        self.forme = forme[1:]
+        self.forme = forme if nombre is None else forme[1:]
         self.dtype = poids.dtype
         self.stockage = np.dtype({'BF16': '<u2', 'F16': '<f2', 'F32': '<f4', 'U32': '<u4', 'U8': 'u1'}[dtype])
         self.octets = math.prod(self.forme) * self.stockage.itemsize
-        if fin - self.debut != self.octets * nombre:
+        if fin - self.debut != self.octets * (nombre or 1):
             raise ValueError(f'Taille incompatible : {nom}')
 
     def lire(self, expert):
@@ -36,7 +42,8 @@ class PlanPoids:
         if len(brut) != self.octets:
             raise OSError('Lecture incomplète du poids d’expert')
         tableau = np.frombuffer(brut, self.stockage).reshape(1, *self.forme)
-        return mx.array(tableau).view(self.dtype)
+        valeur = mx.array(tableau).view(self.dtype)
+        return valeur.swapaxes(-1, -2) if self.transpose else valeur
 
 
 class CacheExperts:
@@ -69,6 +76,41 @@ class CacheExperts:
             if self.valeurs[place] is None:
                 self.valeurs[place] = lecture(int(expert))
             resultat.append(self.valeurs[place])
+        return resultat
+
+
+class PlansParExpert:
+    """Un tenseur safetensors par expert, parfois répartis sur plusieurs fragments."""
+    def __init__(self, sources, cles, poids):
+        tranche = poids[0]
+        self.plans = [PlanPoids(*sources[cle], cle, tranche, None) for cle in cles]
+        self.octets = self.plans[0].octets
+
+    def lire(self, expert):
+        return self.plans[expert].lire(0)
+
+
+class ProjectionIndividuelle(nn.Module):
+    """Projection d’un expert appelé directement par le routeur du modèle."""
+    def __init__(self, numero, reference, plans, cache):
+        super().__init__()
+        self.numero = numero
+        self._plans = plans
+        self._cache = cache
+        self._gabarit = copy(reference)
+        for parametre in plans:
+            del self._gabarit[parametre]
+
+    def _lire(self, _):
+        projection = copy(self._gabarit)
+        for nom, plan in self._plans.items():
+            projection[nom] = plan.lire(0)[0]
+        return projection
+
+    def __call__(self, x):
+        projection, = self._cache.charger(self.numero, [0], self._lire, False)
+        resultat = projection(x)
+        mx.eval(resultat)
         return resultat
 
 
@@ -114,41 +156,125 @@ class Projection(nn.Module):
         return y.reshape(*indices.shape, *y.shape[-2:])
 
 
+def sources_dbrx(parent, module, sources):
+    """Reproduit la découpe et la transposition de dbrx.Model.sanitize dans les en-têtes."""
+    resultat = {}
+    racine = '.'.join(filter(None, (parent, 'experts')))
+    nombre = len(module.experts)
+    for projection in ('v1', 'w1', 'w2'):
+        cle = f'{racine}.mlp.{projection}'
+        if cle not in sources:
+            continue
+        fichier, ((dtype, forme), debut, fin) = sources[cle]
+        if len(forme) != 2 or not nombre or forme[0] % nombre or (fin - debut) % nombre:
+            raise ValueError(f'Table d’experts invalide : {cle}')
+        octets = (fin - debut) // nombre
+        tranche = (dtype, (forme[0] // nombre, forme[1]))
+        for i in range(nombre):
+            nom = f'{racine}.{i}.{projection}.weight'
+            if nom in sources:
+                raise ValueError(f'Deux représentations du poids : {nom}')
+            ligne = debut + i * octets
+            resultat[nom] = fichier, (tranche, ligne, ligne + octets), projection == 'w2'
+    return resultat
+
+
+def sources_separees(nom, parametre, poids, nombre, modules, sources):
+    parent, marque, projection = nom.rpartition('.switch_mlp.')
+    if not marque:
+        return None
+    type_bloc = type(modules.get(parent))
+    if type_bloc is MixtralSparseMoeBlock and parametre in ('weight', 'scales', 'biases'):
+        source = {'gate_proj': 'w1', 'down_proj': 'w2', 'up_proj': 'w3'}.get(projection)
+    elif type_bloc is Qwen3MoeSparseMoeBlock and parametre == 'weight':
+        source = projection if projection in ('gate_proj', 'down_proj', 'up_proj') else None
+    else:
+        return None
+    if source is None:
+        return None
+    cles = [f'{parent}.experts.{i}.{source}.{parametre}' for i in range(nombre)]
+    if not any(cle in sources for cle in cles):
+        return None
+    for cle in cles:
+        if cle not in sources:
+            raise ValueError(f'Projection d’expert manquante : {cle}')
+    if f'{nom}.{parametre}' in sources:
+        raise ValueError(f'Deux représentations du poids : {nom}.{parametre}')
+    return PlansParExpert(sources, cles, poids)
+
+
+def ouvrir_fragments(dossier, fichiers):
+    sources = {}
+    for chemin in sorted(Path(dossier).glob('model*.safetensors')):
+        fichier = fichiers.enter_context(chemin.open('rb'))
+        for nom, description in layout(chemin.name, fichier, os.fstat(fichier.fileno()).st_size).items():
+            if nom in sources:
+                raise ValueError(f'Poids en double : {nom}')
+            sources[nom] = fichier, description
+    return sources
+
+
+def experts_individuels(modules, sources):
+    # Seules les projections dans la liste des experts sont routées. Le linéaire
+    # qui calcule leurs scores, et les experts partagés, restent dans le graphe.
+    individuels, tranches = set(), {}
+    for parent, module in modules.items():
+        experts = module.get('experts')
+        if not isinstance(experts, (list, tuple)) or not all(isinstance(e, nn.Module) for e in experts):
+            continue
+        if type(module) is BlocDbrx:
+            tranches.update(sources_dbrx(parent, module, sources))
+        for i, expert in enumerate(experts):
+            for feuille, projection in expert.named_modules():
+                if type(projection) in (nn.Linear, nn.QuantizedLinear):
+                    individuels.add('.'.join(filter(None, (parent, 'experts', str(i), feuille))))
+    return individuels, tranches
+
+
+def plan_parametre(nom, parametre, poids, nombre, modules, sources, tranches):
+    cle = f'{nom}.{parametre}'
+    if nombre is not None:
+        plan = sources_separees(nom, parametre, poids, nombre, modules, sources)
+        if plan is not None:
+            return plan
+    if cle in tranches:
+        fichier, description, transpose = tranches[cle]
+        return PlanPoids(fichier, description, cle, poids, nombre, transpose=transpose)
+    if cle not in sources:
+        raise ValueError(f'Projection absente sous son nom MLX : {cle}')
+    return PlanPoids(*sources[cle], cle, poids, nombre)
+
+
 def adapter(modele, dossier, budget):
     """À appeler après load(lazy=True), avant la première évaluation des poids."""
     with ExitStack() as fichiers:
-        sources = {}
-        for chemin in sorted(Path(dossier).glob('model*.safetensors')):
-            fichier = fichiers.enter_context(chemin.open('rb'))
-            for nom, description in layout(chemin.name, fichier, os.fstat(fichier.fileno()).st_size).items():
-                if nom in sources:
-                    raise ValueError(f'Poids en double : {nom}')
-                sources[nom] = fichier, description
-        projections = []
-        tailles = Counter()
-        for nom, module in modele.named_modules():
-            if type(module) not in (SwitchLinear, QuantizedSwitchLinear):
+        sources = ouvrir_fragments(dossier, fichiers)
+        modules = dict(modele.named_modules())
+        individuels, tranches = experts_individuels(modules, sources)
+        projections, tailles = [], Counter()
+        for nom, module in modules.items():
+            if nom in individuels:
+                nombre, classe = None, ProjectionIndividuelle
+            elif type(module) in (SwitchLinear, QuantizedSwitchLinear):
+                nombre, classe = module.num_experts, Projection
+            else:
                 continue
-            plans = {}
-            octets = 0
-            for parametre, poids in module.parameters().items():
-                cle = f'{nom}.{parametre}'
-                if cle not in sources:
-                    raise ValueError(f'Projection absente sous son nom MLX : {cle}')
-                plan = PlanPoids(*sources[cle], cle, poids, module.num_experts)
-                plans[parametre] = plan
-                octets += plan.octets
-            tailles[octets] += module.num_experts
-            projections.append((nom, module, plans, octets))
+            plans = {p: plan_parametre(nom, p, poids, nombre, modules, sources, tranches)
+                     for p, poids in module.parameters().items()}
+            octets = sum(plan.octets for plan in plans.values())
+            tailles[octets] += nombre or 1
+            projections.append((classe, nom, module, plans, octets))
         minimum = sum(tailles)
         if not projections or budget < minimum:
             raise ValueError(f'Projections routées absentes ou cache insuffisant (minimum {minimum} octets)')
         total = sum(n * octets for octets, n in tailles.items())
         caches = {octets: CacheExperts(min(n, 1 + (budget - minimum) * n // total)) for octets, n in tailles.items()}
-        remplacements = [(nom, Projection(i, module, plans, caches[octets])) for i, (nom, module, plans, octets) in enumerate(projections)]
+        remplacements = [(nom, classe(i, module, plans, caches[octets]))
+                         for i, (classe, nom, module, plans, octets) in enumerate(projections)]
         modele.update_modules(tree_unflatten(remplacements))
         # Garder les fichiers ouverts tant que les projections peuvent demander leurs tranches.
         modele._fichiers_splash = fichiers.pop_all()
+        weakref.finalize(modele, modele._fichiers_splash.close)
     return len(projections)
 
 
