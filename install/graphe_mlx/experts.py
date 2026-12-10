@@ -1,7 +1,6 @@
 """Projections routées MLX. Les activations et le routeur restent ceux du modèle."""
 
 import ctypes as c
-import fcntl
 import math
 import os
 from copy import copy
@@ -228,13 +227,6 @@ def ouvrir_fragments(dossier, fichiers):
     sources = {}
     for chemin in sorted(Path(dossier).glob('model*.safetensors')):
         fichier = fichiers.enter_context(chemin.open('rb'))
-        # Le cache ARC conserve déjà les tranches chaudes. Ne pas les retenir
-        # une seconde fois dans le cache de fichiers sur les volumes compatibles.
-        if hasattr(fcntl, 'F_NOCACHE'):
-            try:
-                fcntl.fcntl(fichier.fileno(), fcntl.F_NOCACHE, 1)
-            except OSError:
-                pass
         for nom, description in layout(chemin.name, fichier, os.fstat(fichier.fileno()).st_size).items():
             if nom in sources:
                 raise ValueError(f'Poids en double : {nom}')
