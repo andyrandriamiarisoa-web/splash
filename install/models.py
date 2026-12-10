@@ -196,6 +196,14 @@ def parse_draft_model(value: str) -> str:
 def hash_file(path: Path, digest) -> str:
     """The hex digest of path's content fed to digest, a hashlib object."""
     with path.open("rb") as file:
+        # La vérification parcourt aussi les experts froids. Éviter que ce passage
+        # séquentiel remplisse le cache de fichiers avant le démarrage du moteur.
+        if path.suffix in {".gguf", ".safetensors"} and hasattr(fcntl, "F_NOCACHE"):
+            try:
+                fcntl.fcntl(file.fileno(), fcntl.F_NOCACHE, 1)
+            except OSError:
+                # Certains volumes ne prennent pas en charge ce conseil de lecture.
+                pass
         while chunk := file.read(8 * 1024 * 1024):
             digest.update(chunk)
     return digest.hexdigest()
