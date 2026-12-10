@@ -42,11 +42,12 @@ class TestProjections(unittest.TestCase):
                 lectures.append((projection, i))
                 return (projection, i)
             self.assertEqual(cache.charger(projection, [expert], charger, False), [(projection, expert)])
-        for expert in (0, 1, 2, 1, 2):
+        # Le plus récent (0) doit quitter le cache avant les experts déjà réutilisés.
+        for expert in (1, 2, 1, 2, 0):
             cache.stock.nouveau_routage()
             lire(0, expert)
             lire(1, expert)
-        self.assertEqual(lectures, [(0, 0), (1, 0), (0, 1), (1, 1), (0, 2), (1, 2)])
+        self.assertEqual(lectures, [(0, 1), (1, 1), (0, 2), (1, 2), (0, 0), (1, 0)])
         bloc = mx.zeros((1, 1, 1, 8), mx.float32)
         kv.update_and_fetch(bloc, bloc)
         cache.ajuster()
