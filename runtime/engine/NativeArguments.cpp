@@ -81,9 +81,12 @@ StreamedSetting parseStreamedSetting(std::string_view option, std::string_view v
     return {};
   if (value == "off")
     return {StreamedSetting::Mode::Off, 0};
+  if (option == "--expert-memory" && value == "min")
+    return {StreamedSetting::Mode::Minimum, 0};
   StreamedSetting result{StreamedSetting::Mode::Size, 0};
   if (!parsePositive(value, result.bytes))
-    throw UsageError(std::string(option) + " requires a positive byte count, auto or off");
+    throw UsageError(std::string(option) + (option == "--expert-memory" ? " requires a positive byte count, auto, min or off"
+                                                                        : " requires a positive byte count, auto or off"));
   return result;
 }
 

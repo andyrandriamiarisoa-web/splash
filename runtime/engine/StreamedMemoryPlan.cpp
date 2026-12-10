@@ -54,13 +54,14 @@ struct Part final {
 // The part as `option` sets it: a size is its store, exactly.
 std::optional<Part> resolve(const StreamedPart &part, std::string_view option, std::string &error) {
   if (!part.allBytes) return Part{};
-  const uint64_t bytes = part.setting.bytes;
+  const uint64_t bytes = part.setting.mode == StreamedSetting::Mode::Minimum ? part.minimumBytes : part.setting.bytes;
   switch (part.setting.mode) {
   case StreamedSetting::Mode::Auto:
     if (part.minimumBytes < part.allBytes) return Part{part.minimumBytes, part.allBytes, true, false};
     [[fallthrough]];
   case StreamedSetting::Mode::Off:
     return Part{part.allBytes, part.allBytes, false, false};
+  case StreamedSetting::Mode::Minimum:
   case StreamedSetting::Mode::Size:
     if (bytes >= part.allBytes) return Part{part.allBytes, part.allBytes, false, false};
     if (bytes < part.minimumBytes) {

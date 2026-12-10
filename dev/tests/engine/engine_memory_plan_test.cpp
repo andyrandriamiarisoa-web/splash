@@ -1324,6 +1324,10 @@ void testPlanSetsTheStoresFloor() {
               limit.expertFloorShare == model::kExpertFloorShare,
           "a store that cannot spill does not keep kExpertFloorShare of its slots");
   for (StreamedMemoryInputs sized : {inputs, unwritable}) {
+    sized.experts.setting = {StreamedSetting::Mode::Minimum, 0};
+    const auto minimum = requirePlan(sized);
+    require(minimum.expertBytes == sized.experts.minimumBytes && minimum.expertFloorBytes == minimum.expertBytes,
+            "Le cache minimal doit tenir exactement les experts requis par le modèle");
     sized.experts.setting = {StreamedSetting::Mode::Size, 8 * kGiB};
     const StreamedMemoryPlan exact = requirePlan(sized);
     require(exact.expertBytes == 8 * kGiB && exact.expertFloorBytes == 8 * kGiB && exact.expertFloorShare == 1.0,

@@ -399,13 +399,16 @@ void reportStreamedStores(const model::LoadedModel &loaded, const model::Streama
   }
   if (const model::ExpertStore *store = loaded.expertStore()) {
     const model::ExpertStoreStats stats = store->stats();
-    const bool sized = experts.mode == StreamedSetting::Mode::Size;
+    const bool sized = experts.mode == StreamedSetting::Mode::Size || experts.mode == StreamedSetting::Mode::Minimum;
     // A store --expert-memory sizes is that size in whole slots and chunks,
     // all of it its floor.
-    const std::string size =
-        sized ? ", the " + std::to_string(experts.bytes / kMiB) + " MiB --expert-memory sets" +
-                    (stats.capBytes / kMiB != experts.bytes / kMiB ? " in whole slots and chunks" : "")
-              : automatic(experts, "--expert-memory", "the floors and the KV kept resident");
+    std::string size = automatic(experts, "--expert-memory", "the floors and the KV kept resident");
+    if (experts.mode == StreamedSetting::Mode::Minimum) {
+      size = ", le plus petit magasin compatible avec ce modèle (--expert-memory min)";
+    } else if (sized) {
+      size = ", the " + std::to_string(experts.bytes / kMiB) + " MiB --expert-memory sets";
+      if (stats.capBytes / kMiB != experts.bytes / kMiB) size += " in whole slots and chunks";
+    }
     const std::string floor = std::to_string(stats.floorBytes / kMiB) + " MiB, " +
                               std::to_string(static_cast<int>(std::lround(floorShare * 100))) + "% of its slots";
     const std::string shrinks =

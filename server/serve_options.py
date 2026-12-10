@@ -213,7 +213,7 @@ def parse_ple_memory(value):
 
 
 def parse_expert_memory(value):
-    return _memory_size(value, "16G", ("off",))
+    return _memory_size(value, "16G", ("off", "min"))
 
 
 def parse_sparse_kv_memory(value):
@@ -683,7 +683,8 @@ SERVE_OPTIONS = (
             type=parse_expert_memory,
             default=None,
             metavar="SIZE",
-            help="RAM for the routed experts of a MoE model, e.g. 16G: they "
+            help="RAM for the routed experts of a MoE model. min selects the smallest "
+            "store supported by its weights. With an explicit size, e.g. 16G, they "
             "stream through a store of exactly this size, which neither grows "
             "nor gives memory back, and read the other experts from the SSD "
             "when a token routes them; a size that holds every expert, or "

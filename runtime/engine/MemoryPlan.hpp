@@ -70,7 +70,7 @@ minimumRequiredBytes(uint64_t fixedBytes, uint64_t laneStateBytes,
 // no option, is the store of exactly `bytes` a loaded model streams through,
 // which the engine's plan uses (RuntimeResources::create).
 struct StreamedSetting final {
-  enum class Mode : uint8_t { Auto, Off, Size, Loaded };
+  enum class Mode : uint8_t { Auto, Off, Size, Loaded, Minimum };
   Mode mode = Mode::Auto;
   uint64_t bytes = 0;
 

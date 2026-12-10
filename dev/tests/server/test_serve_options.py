@@ -188,6 +188,7 @@ OPTIONS = {
     "--expert-memory": values(
         "--expert-memory",
         {
+            "min": "min",
             "auto": None,
             "off": "off",
             "OFF": "off",
