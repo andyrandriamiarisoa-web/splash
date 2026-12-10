@@ -43,8 +43,10 @@ class TestProjections(unittest.TestCase):
                 return (projection, i)
             self.assertEqual(cache.charger(projection, [expert], charger, False), [(projection, expert)])
         for expert in (0, 1, 2, 1, 2):
+            cache.stock.nouveau_routage()
             lire(0, expert)
-        self.assertEqual(lectures, [(0, 0), (0, 1), (0, 2)])
+            lire(1, expert)
+        self.assertEqual(lectures, [(0, 0), (1, 0), (0, 1), (1, 1), (0, 2), (1, 2)])
         bloc = mx.zeros((1, 1, 1, 8), mx.float32)
         kv.update_and_fetch(bloc, bloc)
         cache.ajuster()
@@ -52,7 +54,7 @@ class TestProjections(unittest.TestCase):
         for expert in (1, 2):
             lire(0, expert)
             lire(1, expert)
-        self.assertEqual(lectures[3:], [(1, 1), (1, 2)])
+        self.assertEqual(len(lectures), 6)
         lire(0, 0)
         self.assertEqual(lectures[-1], (0, 0))
         for _ in range(2):

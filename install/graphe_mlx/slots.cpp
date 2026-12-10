@@ -1,10 +1,13 @@
 #include "model/SlotRecycler.hpp"
 #include <limits>
+#include <unordered_set>
 
 namespace {
 struct Cache {
   splash::model::SlotRecycler slots;
   uint64_t lecture = 0;
+  bool parRoutage = false;
+  std::unordered_set<uint64_t> expertsDuPas;
 };
 }
 
@@ -15,6 +18,12 @@ extern "C" void *splash_arc_creer(uint32_t taille) noexcept {
 }
 
 extern "C" void splash_arc_liberer(void *cache) noexcept { delete static_cast<Cache *>(cache); }
+
+extern "C" void splash_arc_debut_routage(void *cache) noexcept {
+  auto &c = *static_cast<Cache *>(cache);
+  c.parRoutage = true;
+  c.expertsDuPas.clear();
+}
 
 // Pour chaque emplacement conservé, indiquer son ancienne position à MLX.
 // La compaction native choisit les victimes ARC avant de déplacer les survivants.
@@ -42,7 +51,10 @@ extern "C" int splash_arc_planifier(void *cache, const uint64_t *cles, size_t n,
     ++c.lecture;
     for (size_t i = 0; i < n; ++i) {
       auto s = c.slots.find(cles[i]);
-      if (s) c.slots.touch(*s, c.lecture, balayage);
+      // Les trois projections consomment une décision du routeur. Protéger
+      // leurs entrées durant le lot sans convertir ces lectures en trois votes.
+      const bool dejaChoisi = c.parRoutage && !c.expertsDuPas.insert(cles[i]).second;
+      if (s) c.slots.touch(*s, c.lecture, balayage || dejaChoisi);
       sortie[i] = s ? static_cast<int32_t>(*s) : -1;
     }
     for (size_t i = 0; i < n; ++i)

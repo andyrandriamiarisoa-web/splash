@@ -129,6 +129,11 @@ class CacheExperts:
     def capacite(self):
         return max(1, len(self.valeurs))
 
+    def nouveau_routage(self):
+        debut = self._lib.splash_arc_debut_routage
+        debut.argtypes, debut.restype = [c.c_void_p], None
+        debut(self._cache)
+
     def redimensionner(self, places):
         if places == len(self.valeurs):
             return

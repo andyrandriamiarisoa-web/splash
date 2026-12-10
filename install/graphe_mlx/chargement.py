@@ -50,6 +50,7 @@ def charger_graphe(dossier, budget, *, plafond_resident=None, plafond_partage=No
                     cache = signature(super().__call__).bind(*args, **kwargs).arguments.get('cache')
                 partage.kv = cache if cache is not None else ()
                 try:
+                    partage.stock.nouveau_routage()
                     partage.ajuster()
                     sortie = super().__call__(*args, **kwargs)
                     partage.ajuster()
