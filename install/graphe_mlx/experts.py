@@ -1,6 +1,7 @@
 """Projections routées MLX. Les activations et le routeur restent ceux du modèle."""
 
 import ctypes as c
+import fcntl
 import math
 import os
 from copy import copy
@@ -114,6 +115,22 @@ class ProjectionIndividuelle(nn.Module):
         return resultat
 
 
+def lots_de_routes(routes, places, nombre_experts):
+    """Un lot conserve l’ordre et contient au plus autant d’experts distincts que de places."""
+    if places >= nombre_experts or len(routes) <= places:
+        yield 0, len(routes)
+        return
+    debut = 0
+    presents = set()
+    for i, expert in enumerate(routes):
+        if expert not in presents and len(presents) == places:
+            yield debut, i
+            debut = i
+            presents.clear()
+        presents.add(expert)
+    yield debut, len(routes)
+
+
 class Projection(nn.Module):
     def __init__(self, numero, reference, plans, cache):
         super().__init__()
@@ -136,8 +153,7 @@ class Projection(nn.Module):
         aplati = mx.broadcast_to(x, (*indices.shape, *x.shape[-2:])).reshape(-1, *x.shape[-2:])
         resultats = []
         taille = len(self._cache.valeurs)
-        for debut in range(0, len(routes), taille):
-            fin = min(debut + taille, len(routes))
+        for debut, fin in lots_de_routes(routes, taille, self.experts):
             experts, locaux = np.unique(routes[debut:fin], return_inverse=True)
             lignes = self._cache.charger(self.numero, experts, self._lire, len(routes) >= 3 * self.experts)
             poids = {nom: mx.concatenate([ligne[nom] for ligne in lignes]) for nom in self._plans}
@@ -207,6 +223,13 @@ def ouvrir_fragments(dossier, fichiers):
     sources = {}
     for chemin in sorted(Path(dossier).glob('model*.safetensors')):
         fichier = fichiers.enter_context(chemin.open('rb'))
+        # Le cache ARC conserve déjà les tranches chaudes. Ne pas les retenir
+        # une seconde fois dans le cache de fichiers sur les volumes compatibles.
+        if hasattr(fcntl, 'F_NOCACHE'):
+            try:
+                fcntl.fcntl(fichier.fileno(), fcntl.F_NOCACHE, 1)
+            except OSError:
+                pass
         for nom, description in layout(chemin.name, fichier, os.fstat(fichier.fileno()).st_size).items():
             if nom in sources:
                 raise ValueError(f'Poids en double : {nom}')

@@ -144,6 +144,14 @@ class TestProjections(unittest.TestCase):
                     valeur = modele[nom](entree, ids, sorted_indices=trie)
                     self.assertEqual(valeur.shape, attendu.shape)
                     self.assertTrue(mx.allclose(valeur, attendu, atol=1e-5, rtol=1e-5).item(), nom)
+            # Deux places servent 48 routes répétées dans un seul appel au noyau.
+            entree = mx.random.normal((48, 1, 64))
+            repetees = mx.array([1, 4] * 24)
+            attendu = reference.dense(entree, repetees)
+            with patch.object(mx, 'gather_mm', wraps=mx.gather_mm) as noyau:
+                valeur = modele.dense(entree, repetees)
+                self.assertEqual(noyau.call_count, 1)
+            self.assertTrue(mx.allclose(valeur, attendu, atol=1e-5, rtol=1e-5).item())
             # Un poids absent est refusé avant le remplacement des modules.
             incomplet = dict(poids)
             del incomplet['affine.scales']
