@@ -1,6 +1,8 @@
 """Compare les sorties routées à MLX pour un lot trié et pour un lot ordinaire."""
 
 import json
+import os
+from contextlib import ExitStack
 import tempfile
 import unittest
 from dataclasses import asdict
@@ -10,12 +12,12 @@ from unittest.mock import patch
 import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten
-from mlx_lm.models import dbrx, deepseek_v2, glm4_moe, mixtral, olmoe, phimoe, qwen3_moe
+from mlx_lm.models import dbrx, deepseek_v2, gemma4_text, glm4_moe, mistral4, mixtral, olmoe, phimoe, qwen3_moe
 from mlx_lm.models.switch_layers import SwitchLinear
 from mlx_lm.utils import load_model
 
 from install.graphe_mlx.chargement import charger_graphe, lecteur_origines
-from install.graphe_mlx.experts import PlanPoids, adapter
+from install.graphe_mlx.experts import PlanPoids, adapter, ouvrir_fragments
 
 
 class Projections(nn.Module):
@@ -100,6 +102,67 @@ class TestProjections(unittest.TestCase):
         self.assertIsNone(origines.projection(pile + 1))
         self.assertIsNone(origines.projection(mx.stack(list(morceaux.values()), axis=1)))
         self.assertIsNone(origines.projection(mx.stack([morceaux[n].T for n in ordre])))
+
+    @unittest.skipUnless(lecteur_origines(), 'Extension de provenance MLX absente')
+    def test_partitions_imbriquees_ne_lisent_que_les_octets_de_lexpert(self):
+        brut = mx.arange(4 * 6 * 8, dtype=mx.float32).reshape(4, 6, 8)
+        noms = {'table': brut}
+        vue = mx.split(brut, [1, 3], axis=0)[1]
+        vue = mx.contiguous(mx.split(vue, [1, 5], axis=1)[1])
+        vue = mx.split(vue, [2, 6], axis=2)[1]
+        lecteur = lecteur_origines()(noms)
+        nom, debuts = lecteur.projection(vue)
+        self.assertEqual((nom, debuts), ('table', [1, 1, 2]))
+        self.assertIsNone(lecteur.projection(mx.split(brut + 1, 2, axis=1)[0]))
+        with tempfile.TemporaryDirectory() as dossier, ExitStack() as fichiers:
+            mx.save_safetensors(str(Path(dossier) / 'model.safetensors'), noms)
+            sources = ouvrir_fragments(dossier, fichiers)
+            plan = PlanPoids(*sources[nom], nom, vue, 2, debuts=debuts)
+            with patch.object(os, 'pread', wraps=os.pread) as lire:
+                obtenu = plan.lire(1)[0]
+            self.assertTrue(mx.array_equal(obtenu, brut[2, 1:5, 2:6]).item())
+            fichier, (_, base, _) = sources[nom]
+            self.assertEqual([app.args for app in lire.call_args_list],
+                             [(fichier.fileno(), 16, base + ((2 * 6 + r) * 8 + 2) * 4) for r in range(1, 5)])
+
+    @unittest.skipUnless(lecteur_origines(), 'Extension de provenance MLX absente')
+    def test_poids_fusionnes_gemma4_et_mistral4(self):
+        commun = dict(vocab_size=64, hidden_size=32, num_hidden_layers=1,
+                      num_attention_heads=2, num_key_value_heads=1, intermediate_size=64,
+                      moe_intermediate_size=48, max_position_embeddings=32)
+        gemma = gemma4_text.ModelArgs(num_kv_shared_layers=0, head_dim=16, global_head_dim=16,
+                                     vocab_size_per_layer_input=64, hidden_size_per_layer_input=0,
+                                     enable_moe_block=True, num_experts=4, top_k_experts=2, **commun)
+        mistral = mistral4.ModelArgs('mistral4', n_shared_experts=1, n_routed_experts=4,
+                                     routed_scaling_factor=1, kv_lora_rank=16, q_lora_rank=None,
+                                     norm_topk_prob=True, rms_norm_eps=1e-6, topk_group=1,
+                                     num_experts_per_tok=2, first_k_dense_replace=0, n_group=1,
+                                     qk_rope_head_dim=8, qk_nope_head_dim=8, v_head_dim=16,
+                                     rope_parameters={'rope_type': 'default', 'llama_4_scaling_beta': 0.0,
+                                                      'original_max_position_embeddings': 32}, **commun)
+        for module, args in ((gemma4_text, gemma), (mistral4, mistral)):
+            with self.subTest(modele=args.model_type), tempfile.TemporaryDirectory() as dossier:
+                repertoire = Path(dossier)
+                (repertoire / 'config.json').write_text(json.dumps(asdict(args)))
+                reference = module.Model(args)
+                reference.eval()
+                poids = dict(tree_flatten(reference.parameters()))
+                if module is gemma4_text:
+                    base = 'model.layers.0.experts'
+                    feuilles = base + '.switch_glu'
+                else:
+                    base = 'model.layers.0.mlp.experts'
+                    feuilles = 'model.layers.0.mlp.switch_mlp'
+                gate = poids.pop(feuilles + '.gate_proj.weight')
+                up = poids.pop(feuilles + '.up_proj.weight')
+                fusion = mx.concatenate([gate, up], axis=1)
+                poids[base + '.down_proj'] = poids.pop(feuilles + '.down_proj.weight')
+                mx.save_safetensors(str(repertoire / 'model-1.safetensors'), poids)
+                mx.save_safetensors(str(repertoire / 'model-2.safetensors'), {base + '.gate_up_proj': fusion})
+                modele, _, projections = charger_graphe(repertoire, gate[0].nbytes)
+                self.assertEqual(projections, 3)
+                for jetons in (mx.array([[3, 5, 11, 17]]), mx.array([[7]])):
+                    self.assertTrue(mx.allclose(modele(jetons), reference(jetons), atol=1e-5, rtol=1e-5).item())
 
     def test_modele_dbrx_brut_depuis_deux_fragments(self):
         args = dbrx.ModelArgs('dbrx', 64, 32, {'ffn_hidden_size': 48, 'moe_num_experts': 4,

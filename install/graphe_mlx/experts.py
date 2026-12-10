@@ -23,27 +23,70 @@ from mlx_lm.models.switch_layers import QuantizedSwitchLinear, SwitchLinear
 from install.delta import layout
 
 
+def pas_lignes(forme):
+    """Pas en éléments d’un tenseur safetensors contigu, axe intérieur en dernier."""
+    produit, pas = 1, []
+    for taille in reversed(forme):
+        pas.append(produit)
+        produit *= taille
+    return tuple(reversed(pas))
+
+
 class PlanPoids:
-    def __init__(self, fichier, description, nom, poids, nombre, transpose=False):
-        (dtype, forme), self.debut, fin = description
-        self.transpose = transpose
-        forme_modele = tuple(reversed(forme)) if transpose else tuple(forme)
-        if forme_modele != tuple(poids.shape) or (nombre is not None and (nombre < 1 or forme[0] != nombre)):
+    def __init__(self, fichier, description, nom, poids, nombre, transpose=False, debuts=None):
+        (dtype, forme), debut, fin = description
+        forme = tuple(forme)
+        vue = tuple(reversed(poids.shape)) if transpose else tuple(poids.shape)
+        if debuts is None:
+            if vue != forme:
+                raise ValueError(f'Dimensions incompatibles : {nom}')
+            debuts = (0,) * len(vue)
+        if (len(debuts) != len(forme) or len(vue) != len(forme)
+                or any(d < 0 or n < 1 or d + n > f for d, n, f in zip(debuts, vue, forme))
+                or (nombre is not None and (not vue or vue[0] != nombre or nombre < 1))):
             raise ValueError(f'Dimensions incompatibles : {nom}')
         if DTYPE_SAFETENSORS.get(poids.dtype) != dtype:
             raise ValueError(f'Type de poids incompatible : {nom}')
-        self.fichier = fichier
-        self.forme = forme if nombre is None else forme[1:]
-        self.dtype = poids.dtype
+        self.fichier, self.transpose, self.dtype = fichier, transpose, poids.dtype
         self.stockage = np.dtype({'BF16': '<u2', 'F16': '<f2', 'F32': '<f4', 'U32': '<u4', 'U8': 'u1'}[dtype])
-        self.octets = math.prod(self.forme) * self.stockage.itemsize
-        if fin - self.debut != self.octets * (nombre or 1):
+        octet = self.stockage.itemsize
+        if fin - debut != math.prod(forme) * octet:
             raise ValueError(f'Taille incompatible : {nom}')
+        pas = pas_lignes(forme)
+        self.debut = debut + sum(d * p for d, p in zip(debuts, pas)) * octet
+        self.nombre = nombre or 1
+        self.pas_expert = pas[0] * octet if nombre is not None else 0
+        self.forme = vue[1:] if nombre is not None else vue
+        pas = pas[1:] if nombre is not None else pas
+        self.octets = math.prod(self.forme) * octet
+        # Coalescer le suffixe contigu. Une coupe gate/up sur les lignes tient
+        # en une lecture par expert. Une coupe de colonnes ne lit que ses lignes.
+        bloc = 1
+        axes = len(self.forme)
+        while axes and (self.forme[axes - 1] == 1 or pas[axes - 1] == bloc):
+            axes -= 1
+            bloc *= self.forme[axes]
+        self.bloc = bloc * octet
+        self.preforme = self.forme[:axes]
+        self.pas_blocs = tuple(p * octet for p in pas[:axes])
+
+    def _bloc(self, position):
+        brut = os.pread(self.fichier.fileno(), self.bloc, position)
+        if len(brut) != self.bloc:
+            raise OSError('Lecture incomplète du poids d’expert')
+        return brut
 
     def lire(self, expert):
-        brut = os.pread(self.fichier.fileno(), self.octets, self.debut + expert * self.octets)
-        if len(brut) != self.octets:
-            raise OSError('Lecture incomplète du poids d’expert')
+        if not 0 <= expert < self.nombre:
+            raise ValueError('Indice d’expert hors limites')
+        position = self.debut + expert * self.pas_expert
+        if not self.preforme:
+            brut = self._bloc(position)
+        else:
+            brut = bytearray(self.octets)
+            for i, coord in enumerate(np.ndindex(self.preforme)):
+                adresse = position + sum(c * p for c, p in zip(coord, self.pas_blocs))
+                brut[i * self.bloc:(i + 1) * self.bloc] = self._bloc(adresse)
         tableau = np.frombuffer(brut, self.stockage).reshape(1, *self.forme)
         valeur = mx.array(tableau).view(self.dtype)
         return valeur.swapaxes(-1, -2) if self.transpose else valeur
@@ -259,6 +302,11 @@ def plan_parametre(nom, parametre, poids, nombre, modules, sources, tranches, or
             if source != cle and cle in sources:
                 raise ValueError(f'Deux représentations du poids : {cle}')
             return PlanPoids(*sources[source], source, poids, nombre)
+        if isinstance(source, tuple):
+            brut, debuts = source
+            if brut != cle and cle in sources:
+                raise ValueError(f'Deux représentations du poids : {cle}')
+            return PlanPoids(*sources[brut], brut, poids, nombre, debuts=debuts)
         if isinstance(source, list) and nombre is not None and len(source) == nombre:
             if cle in sources:
                 raise ValueError(f'Deux représentations du poids : {cle}')

@@ -11,6 +11,7 @@
 #include <mlx/primitives.h>
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/string.h>
+#include <nanobind/stl/vector.h>
 
 namespace nb = nanobind;
 namespace mx = mlx::core;
@@ -27,12 +28,16 @@ public:
         }
     }
 
-    nb::object projection(const mx::array &poids) const {
+    nb::object projection(const mx::array &valeur) const {
+        const auto &poids = sans_copie(valeur);
         if (const auto *nom = source(poids)) {
             return nb::str(nom->c_str());
         }
         if (!poids.has_primitive() || poids.ndim() == 0) {
             return nb::none();
+        }
+        if (std::string_view(poids.primitive().name()) == "Split") {
+            return partition(poids);
         }
         if (const auto *nom = source_ligne(poids)) {
             nb::list unique;
@@ -62,7 +67,65 @@ private:
         return it == sources.end() ? nullptr : &it->second;
     }
 
-    const std::string *source_ligne(const mx::array &ligne) const {
+    static const mx::array &sans_copie(const mx::array &valeur) {
+        const mx::array *courant = &valeur;
+        while (courant->has_primitive() && std::string_view(courant->primitive().name()) == "Contiguous" &&
+               courant->inputs().size() == 1) {
+            courant = &courant->inputs().front();
+        }
+        return *courant;
+    }
+
+    // Une partition conserve l’ordre et la forme des autres axes. La position
+    // de la sortie et les tailles de ses sœurs donnent son origine dans l’entrée.
+    static bool situer(const mx::array &sortie, const mx::array &entree, std::vector<int64_t> &debuts) {
+        if (sortie.ndim() != entree.ndim() || sortie.dtype() != entree.dtype()) {
+            return false;
+        }
+        const auto dim = std::mismatch(sortie.shape().begin(), sortie.shape().end(), entree.shape().begin()).first;
+        if (dim == sortie.shape().end()) {
+            return true;
+        }
+        const size_t axe = dim - sortie.shape().begin();
+        int64_t total = 0;
+        const auto soeurs = sortie.outputs();
+        for (size_t i = 0; i < soeurs.size(); ++i) {
+            const auto &forme = soeurs[i].shape();
+            if (forme.size() != entree.ndim()) {
+                return false;
+            }
+            for (size_t j = 0; j < forme.size(); ++j) {
+                if (j != axe && forme[j] != entree.shape(j)) {
+                    return false;
+                }
+            }
+            if (static_cast<int>(i) == sortie.sibling_position()) {
+                debuts[axe] += total;
+            }
+            total += forme[axe];
+        }
+        return total == entree.shape(axe);
+    }
+
+    nb::object partition(const mx::array &sortie) const {
+        std::vector<int64_t> debuts(sortie.ndim(), 0);
+        const mx::array *courant = &sortie;
+        while (courant->has_primitive() && std::string_view(courant->primitive().name()) == "Split" &&
+               courant->inputs().size() == 1) {
+            const auto &entree = sans_copie(courant->inputs().front());
+            if (!situer(*courant, entree, debuts)) {
+                return nb::none();
+            }
+            courant = &entree;
+        }
+        if (const auto *nom = source(*courant)) {
+            return nb::make_tuple(*nom, debuts);
+        }
+        return nb::none();
+    }
+
+    const std::string *source_ligne(const mx::array &valeur) const {
+        const auto &ligne = sans_copie(valeur);
         if (ligne.inputs().size() != 1 || !ligne.has_primitive()) {
             return nullptr;
         }
