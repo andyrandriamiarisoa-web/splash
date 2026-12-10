@@ -8,11 +8,11 @@ from pathlib import Path
 from http.server import ThreadingHTTPServer
 
 import mlx.core as mx
-from mlx_lm import load
+from mlx_lm.utils import load_tokenizer
 from mlx_lm import server
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from install.graphe_mlx.experts import adapter
+from install.graphe_mlx.chargement import charger_graphe
 
 
 class ModeleLocal(server.ModelProvider):
@@ -35,8 +35,8 @@ class ModeleLocal(server.ModelProvider):
     def _load(self, model_path, adapter_path=None, draft_model_path=None):
         if model_path != self.cli_args.model or adapter_path or draft_model_path or self.is_distributed:
             raise ValueError('Seul le modèle local configuré est disponible')
-        modele, tokenizer = load(model_path, lazy=True, trust_remote_code=False)
-        n = adapter(modele, model_path, self.cli_args.cache_experts)
+        modele, config, n = charger_graphe(model_path, self.cli_args.cache_experts)
+        tokenizer = load_tokenizer(model_path, eos_token_ids=config.get('eos_token_id'))
         mx.eval(modele.parameters())
         self.model, self.tokenizer = modele, tokenizer
         self.model_key = (model_path, None, None)

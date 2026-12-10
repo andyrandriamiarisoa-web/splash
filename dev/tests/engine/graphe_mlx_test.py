@@ -10,10 +10,11 @@ from unittest.mock import patch
 import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten
-from mlx_lm.models import dbrx, deepseek_v2, glm4_moe, mixtral, olmoe, qwen3_moe
+from mlx_lm.models import dbrx, deepseek_v2, glm4_moe, mixtral, olmoe, phimoe, qwen3_moe
 from mlx_lm.models.switch_layers import SwitchLinear
 from mlx_lm.utils import load_model
 
+from install.graphe_mlx.chargement import charger_graphe, lecteur_origines
 from install.graphe_mlx.experts import PlanPoids, adapter
 
 
@@ -46,6 +47,12 @@ class TestProjections(unittest.TestCase):
         cas = [(mixtral, mistral, False), (mixtral, mistral, True), (qwen3_moe, qwen, False),
                (olmoe, olmo, False), (olmoe, olmo, True), (deepseek_v2, deepseek, False),
                (deepseek_v2, deepseek, True), (glm4_moe, glm, False), (glm4_moe, glm, True)]
+        if lecteur_origines() is not None:
+            phi = phimoe.ModelArgs(num_local_experts=4, max_position_embeddings=32,
+                                   original_max_position_embeddings=32, rope_scaling={
+                                       'short_factor': [1.0] * 8, 'long_factor': [1.0] * 8,
+                                       'short_mscale': 1.0, 'long_mscale': 1.0}, **commun)
+            cas.extend([(phimoe, phi, False), (phimoe, phi, True)])
         for module, args, quantifie in cas:
             with self.subTest(modele=args.model_type, quantifie=quantifie), tempfile.TemporaryDirectory() as dossier:
                 repertoire = Path(dossier)
@@ -67,7 +74,7 @@ class TestProjections(unittest.TestCase):
                         continue
                     parent, feuille = nom.split('.switch_mlp.')
                     projection, parametre = feuille.split('.')
-                    if module is mixtral:
+                    if module in (mixtral, phimoe):
                         projection = {'gate_proj': 'w1', 'down_proj': 'w2', 'up_proj': 'w3'}[projection]
                     tenseur = poids.pop(nom)
                     for i in range(4):
@@ -76,10 +83,23 @@ class TestProjections(unittest.TestCase):
                 for i in range(2):
                     mx.save_safetensors(str(repertoire / f'model-{i}.safetensors'),
                                         {k: poids[k] for k in noms[i::2]})
-                modele, _ = load_model(repertoire, lazy=True)
-                self.assertEqual(adapter(modele, repertoire, 32 * 64 * 4), 3)
+                modele, _, projections = charger_graphe(repertoire, 32 * 64 * 4)
+                self.assertEqual(projections, 3)
                 jetons = mx.array([[7, 11, 33]])
                 self.assertTrue(mx.allclose(modele(jetons), reference(jetons), atol=1e-5, rtol=1e-5).item())
+
+    @unittest.skipUnless(lecteur_origines(), 'Extension de provenance MLX absente')
+    def test_ordre_exact_du_graphe_et_refus_des_transformations(self):
+        morceaux = {nom: mx.ones((4, 3)) for nom in ('vert', 'bleu', 'rouge')}
+        origines = lecteur_origines()(morceaux)
+        ordre = ('rouge', 'vert', 'bleu')
+        pile = mx.stack([morceaux[nom] for nom in ordre])
+        self.assertEqual(origines.projection(pile), list(ordre))
+        self.assertEqual(origines.projection(mx.stack([morceaux['vert']])), ['vert'])
+        self.assertEqual(origines.projection(morceaux['vert']), 'vert')
+        self.assertIsNone(origines.projection(pile + 1))
+        self.assertIsNone(origines.projection(mx.stack(list(morceaux.values()), axis=1)))
+        self.assertIsNone(origines.projection(mx.stack([morceaux[n].T for n in ordre])))
 
     def test_modele_dbrx_brut_depuis_deux_fragments(self):
         args = dbrx.ModelArgs('dbrx', 64, 32, {'ffn_hidden_size': 48, 'moe_num_experts': 4,

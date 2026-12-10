@@ -259,9 +259,21 @@ def experts_individuels(modules, sources):
     return individuels, tranches
 
 
-def plan_parametre(nom, parametre, poids, nombre, modules, sources, tranches):
+def plan_parametre(nom, parametre, poids, nombre, modules, sources, tranches, origines):
     cle = f'{nom}.{parametre}'
-    if nombre is not None:
+    if origines is not None:
+        source = origines.projection(poids)
+        if isinstance(source, str):
+            if source != cle and cle in sources:
+                raise ValueError(f'Deux représentations du poids : {cle}')
+            return PlanPoids(*sources[source], source, poids, nombre)
+        if isinstance(source, list) and nombre is not None and len(source) == nombre:
+            if cle in sources:
+                raise ValueError(f'Deux représentations du poids : {cle}')
+            return PlansParExpert(sources, source, poids)
+        if cle not in tranches:
+            raise ValueError(f'Transformation de poids sans lecture équivalente : {cle}')
+    elif nombre is not None:
         plan = sources_separees(nom, parametre, poids, nombre, modules, sources)
         if plan is not None:
             return plan
@@ -273,7 +285,7 @@ def plan_parametre(nom, parametre, poids, nombre, modules, sources, tranches):
     return PlanPoids(*sources[cle], cle, poids, nombre)
 
 
-def adapter(modele, dossier, budget):
+def adapter(modele, dossier, budget, *, origines=None):
     """À appeler après load(lazy=True), avant la première évaluation des poids."""
     with ExitStack() as fichiers:
         sources = ouvrir_fragments(dossier, fichiers)
@@ -287,7 +299,7 @@ def adapter(modele, dossier, budget):
                 nombre, classe = module.num_experts, Projection
             else:
                 continue
-            plans = {p: plan_parametre(nom, p, poids, nombre, modules, sources, tranches)
+            plans = {p: plan_parametre(nom, p, poids, nombre, modules, sources, tranches, origines)
                      for p, poids in module.parameters().items()}
             octets = sum(plan.octets for plan in plans.values())
             tailles[octets] += nombre or 1
