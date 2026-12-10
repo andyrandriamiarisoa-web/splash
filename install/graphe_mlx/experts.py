@@ -15,7 +15,10 @@ import mlx.nn as nn
 import numpy as np
 from mlx.utils import tree_unflatten
 from mlx_lm.models.dbrx import SparseMoeBlock as BlocDbrx
+from mlx_lm.models.deepseek_v2 import DeepseekV2MoE
+from mlx_lm.models.glm4_moe import MoE as BlocGlm4
 from mlx_lm.models.mixtral import MixtralSparseMoeBlock
+from mlx_lm.models.olmoe import OlmoeSparseMoeBlock
 from mlx_lm.models.qwen3_moe import Qwen3MoeSparseMoeBlock
 from mlx_lm.models.switch_layers import QuantizedSwitchLinear, SwitchLinear
 from install.delta import layout
@@ -200,13 +203,15 @@ def sources_separees(nom, parametre, poids, nombre, modules, sources):
     if not marque:
         return None
     type_bloc = type(modules.get(parent))
-    if type_bloc is MixtralSparseMoeBlock and parametre in ('weight', 'scales', 'biases'):
-        source = {'gate_proj': 'w1', 'down_proj': 'w2', 'up_proj': 'w3'}.get(projection)
-    elif type_bloc is Qwen3MoeSparseMoeBlock and parametre == 'weight':
-        source = projection if projection in ('gate_proj', 'down_proj', 'up_proj') else None
-    else:
+    if projection not in ('gate_proj', 'down_proj', 'up_proj') or parametre not in ('weight', 'scales', 'biases'):
         return None
-    if source is None:
+    # Ces graphes empilent les experts dans l’ordre du routeur dans Model.sanitize.
+    if type_bloc is MixtralSparseMoeBlock:
+        source = {'gate_proj': 'w1', 'down_proj': 'w2', 'up_proj': 'w3'}[projection]
+    elif (type_bloc in (DeepseekV2MoE, BlocGlm4, OlmoeSparseMoeBlock)
+          or type_bloc is Qwen3MoeSparseMoeBlock and parametre == 'weight'):
+        source = projection
+    else:
         return None
     cles = [f'{parent}.experts.{i}.{source}.{parametre}' for i in range(nombre)]
     if not any(cle in sources for cle in cles):

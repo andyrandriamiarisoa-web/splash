@@ -10,7 +10,7 @@ from unittest.mock import patch
 import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten
-from mlx_lm.models import dbrx, mixtral, qwen3_moe
+from mlx_lm.models import dbrx, deepseek_v2, glm4_moe, mixtral, olmoe, qwen3_moe
 from mlx_lm.models.switch_layers import SwitchLinear
 from mlx_lm.utils import load_model
 
@@ -25,7 +25,7 @@ class Projections(nn.Module):
 
 
 class TestProjections(unittest.TestCase):
-    def test_poids_separes_mixtral_et_qwen(self):
+    def test_poids_separes_des_graphes_mlx(self):
         commun = dict(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=1,
                       num_attention_heads=2, num_key_value_heads=1, num_experts_per_tok=2)
         mistral = mixtral.ModelArgs('mixtral', num_local_experts=4, **commun)
@@ -33,14 +33,32 @@ class TestProjections(unittest.TestCase):
                                    moe_intermediate_size=64, rms_norm_eps=1e-6, head_dim=16, rope_theta=10000,
                                    tie_word_embeddings=False, max_position_embeddings=32, norm_topk_prob=True,
                                    **commun)
-        for module, args, quantifie in ((mixtral, mistral, False), (mixtral, mistral, True), (qwen3_moe, qwen, False)):
+        olmo = olmoe.ModelArgs('olmoe', num_experts=4, rms_norm_eps=1e-6, **commun)
+        deepseek = deepseek_v2.ModelArgs(n_routed_experts=4, n_shared_experts=1, kv_lora_rank=16,
+                                        q_lora_rank=None, qk_rope_head_dim=8, qk_nope_head_dim=8,
+                                        v_head_dim=16, moe_intermediate_size=64, rope_scaling={'factor': 1.0}, **commun)
+        glm = glm4_moe.ModelArgs('glm4_moe', n_routed_experts=4, n_shared_experts=1, n_group=2,
+                                 topk_group=1, first_k_dense_replace=0, head_dim=16, moe_intermediate_size=64,
+                                 use_qk_norm=False, norm_topk_prob=True, routed_scaling_factor=1.0,
+                                 max_position_embeddings=32, rms_norm_eps=1e-6, rope_theta=10000,
+                                 rope_scaling=None, partial_rotary_factor=1.0, attention_bias=False,
+                                 tie_word_embeddings=False, **commun)
+        cas = [(mixtral, mistral, False), (mixtral, mistral, True), (qwen3_moe, qwen, False),
+               (olmoe, olmo, False), (olmoe, olmo, True), (deepseek_v2, deepseek, False),
+               (deepseek_v2, deepseek, True), (glm4_moe, glm, False), (glm4_moe, glm, True)]
+        for module, args, quantifie in cas:
             with self.subTest(modele=args.model_type, quantifie=quantifie), tempfile.TemporaryDirectory() as dossier:
                 repertoire = Path(dossier)
                 config = asdict(args)
                 reference = module.Model(args)
                 if quantifie:
                     config['quantization'] = {'group_size': 32, 'bits': 4}
-                    nn.quantize(reference, **config['quantization'])
+                    # Les petits axes d’attention latente du banc restent flottants.
+                    if module in (deepseek_v2, glm4_moe):
+                        nn.quantize(reference, **config['quantization'],
+                                    class_predicate=lambda _, module: isinstance(module, SwitchLinear))
+                    else:
+                        nn.quantize(reference, **config['quantization'])
                 reference.eval()
                 (repertoire / 'config.json').write_text(json.dumps(config))
                 poids = dict(tree_flatten(reference.parameters()))
